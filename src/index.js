@@ -8,6 +8,20 @@ async function sha256(text) {
     .join("");
 }
 
+function extractRoomKey(request) {
+  const fromHeader = request.headers.get("X-Room-Key");
+  if (fromHeader) return fromHeader.trim();
+  
+  const protoHeader = request.headers.get("Sec-WebSocket-Protocol");
+  if (protoHeader) {
+    const parts = protoHeader.split(",").map((s) => s.trim());
+    const idx = parts.indexOf("auth");
+    if (idx !== -1 && parts[idx + 1]) return parts[idx + 1];
+  }
+
+  return null;
+}
+
 export class Hub {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -18,9 +32,18 @@ export class Hub {
 
   async fetch(request) {
     const role = request.headers.get("X-Role") === "ro" ? "ro" : "rw";
+    const acceptedProto = request.headers.get("X-Accepted-Proto");
+
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [role]);
-    return new Response(null, { status: 101, webSocket: client });
+
+    const headers = new Headers();
+    
+    if (acceptedProto) {
+      headers.set("Sec-WebSocket-Protocol", acceptedProto);
+    }
+
+    return new Response(null, { status: 101, webSocket: client, headers });
   }
 
   webSocketMessage(ws, msg) {
@@ -47,7 +70,7 @@ export default {
       return new Response("Expected WebSocket", { status: 426 });
     }
 
-    const key = request.headers.get("X-Room-Key");
+    const key = extractRoomKey(request);
     if (!key) return new Response("Missing room key", { status: 400 });
 
     let room, role;
@@ -59,11 +82,14 @@ export default {
       role = "rw";
     }
     if (!room) return new Response("Bad key", { status: 400 });
-    
+
     const headers = new Headers(request.headers);
     headers.set("X-Role", role);
-    const forwarded = new Request(request, { headers });
+    if (!request.headers.get("X-Room-Key")) {
+      headers.set("X-Accepted-Proto", "auth");
+    }
 
+    const forwarded = new Request(request, { headers });
     return env.HUB.get(env.HUB.idFromName(room)).fetch(forwarded);
   },
 };
