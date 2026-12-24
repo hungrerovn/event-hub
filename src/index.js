@@ -8,29 +8,43 @@ async function sha256(text) {
     .join("");
 }
 
+function getProtocols(request) {
+  return (request.headers.get("Sec-WebSocket-Protocol") || "")
+    .split(",")
+    .map((s) => s.trim());
+}
+
 function extractRoomKey(request) {
   const fromHeader = request.headers.get("X-Room-Key");
   if (fromHeader) return fromHeader.trim();
-  
-  const protoHeader = request.headers.get("Sec-WebSocket-Protocol");
-  if (protoHeader) {
-    const parts = protoHeader.split(",").map((s) => s.trim());
-    const idx = parts.indexOf("auth");
-    if (idx !== -1 && parts[idx + 1]) return parts[idx + 1];
-  }
 
-  return null;
+  const parts = getProtocols(request);
+  const i = parts.indexOf("auth");
+  return i !== -1 && parts[i + 1] ? parts[i + 1] : null;
+}
+
+function getIp(request) {
+  return request.headers.get("CF-Connecting-IP") || "unknown";
 }
 
 export class Hub {
   constructor(ctx, env) {
     this.ctx = ctx;
+    this.env = env;
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair("ping", "pong")
     );
   }
 
   async fetch(request) {
+    // Phòng đang trống = phòng mới
+    if (this.ctx.getWebSockets().length === 0) {
+      const { success } = await this.env.ROOM_LIMITER.limit({
+        key: getIp(request),
+      });
+      if (!success) return new Response("Too many rooms", { status: 429 });
+    }
+
     const role = request.headers.get("X-Role") === "ro" ? "ro" : "rw";
     const acceptedProto = request.headers.get("X-Accepted-Proto");
 
@@ -38,7 +52,6 @@ export class Hub {
     this.ctx.acceptWebSocket(server, [role]);
 
     const headers = new Headers();
-    
     if (acceptedProto) {
       headers.set("Sec-WebSocket-Protocol", acceptedProto);
     }
@@ -66,28 +79,34 @@ export class Hub {
 
 export default {
   async fetch(request, env) {
-    if (request.headers.get("Upgrade") !== "websocket") {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket", { status: 426 });
     }
+
+    const { success } = await env.LIMITER.limit({ key: getIp(request) });
+    if (!success) return new Response("Too many requests", { status: 429 });
 
     const key = extractRoomKey(request);
     if (!key) return new Response("Missing room key", { status: 400 });
 
-    let room, role;
-    if (key.startsWith("ro_")) {
-      room = key.slice(3);
-      role = "ro";
-    } else {
-      room = await sha256(key);
-      role = "rw";
+    const protos = getProtocols(request);
+    const i = protos.indexOf("auth");
+
+    const isRo =
+      request.headers.get("X-Role") === "ro" ||
+      (i !== -1 && protos[i + 2] === "ro");
+
+    if (isRo && !/^[0-9a-f]{64}$/.test(key)) {
+      return new Response("Bad key", { status: 400 });
     }
-    if (!room) return new Response("Bad key", { status: 400 });
+
+    const role = isRo ? "ro" : "rw";
+    const room = isRo ? key : await sha256(key);
 
     const headers = new Headers(request.headers);
     headers.set("X-Role", role);
-    if (!request.headers.get("X-Room-Key")) {
-      headers.set("X-Accepted-Proto", "auth");
-    }
+    headers.delete("X-Accepted-Proto");
+    if (i !== -1) headers.set("X-Accepted-Proto", "auth");
 
     const forwarded = new Request(request, { headers });
     return env.HUB.get(env.HUB.idFromName(room)).fetch(forwarded);
